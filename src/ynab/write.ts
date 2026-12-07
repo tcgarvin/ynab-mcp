@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { YnabClient } from './client';
+import { fromMilliunits } from './read';
 
 export interface CategorizationRequest {
   transactionId: string;
@@ -160,4 +161,86 @@ function toResult(request: CategorizationRequest, saved: SavedTransaction | unde
     category: saved.category_name ?? null,
     approved: saved.approved,
   };
+}
+
+const monthCategorySchema = z.object({
+  data: z.object({
+    category: z.object({
+      id: z.string(),
+      name: z.string(),
+      category_group_name: z.string().nullish(),
+      deleted: z.boolean(),
+      internal: z.boolean().nullish(),
+      budgeted: z.number(),
+      balance: z.number(),
+    }),
+  }),
+});
+
+/** Exactly one of `assigned` (the new total) or `add` (a change, negative to remove) is set. */
+export type AssignmentRequest = {
+  month: string;
+  categoryId: string;
+} & ({ assigned: number; add?: undefined } | { add: number; assigned?: undefined });
+
+/** Larger than any real budget, and small enough that three decimal places stay exact. */
+export const MAX_ASSIGN_AMOUNT = 1_000_000_000;
+
+/** Converts a decimal amount to YNAB's integer thousandths, refusing anything finer than that. */
+export function toMilliunits(amount: number): number {
+  // toFixed rounds to the nearest thousandth, so it only round-trips amounts that already are one.
+  if (!(Math.abs(amount) <= MAX_ASSIGN_AMOUNT) || Number(amount.toFixed(3)) !== amount) {
+    throw new Error(`${amount} has more than three decimal places or is out of range.`);
+  }
+  return Math.round(amount * 1000);
+}
+
+/**
+ * Sets how much is assigned to one category in one month, and reports the amounts before and after.
+ *
+ * The category is read first, in both modes: "add" needs the current amount, and reporting the
+ * previous amount lets the change be undone. That makes two YNAB requests per call. The saved
+ * amount is compared with the target, because a successful response doesn't prove a change applied.
+ */
+export async function assignToCategory(
+  client: YnabClient,
+  planId: string,
+  request: AssignmentRequest,
+) {
+  const path =
+    `/plans/${encodeURIComponent(planId)}/months/${encodeURIComponent(request.month)}` +
+    `/categories/${encodeURIComponent(request.categoryId)}`;
+
+  const before = (await client.get(path, monthCategorySchema)).data.category;
+  if (before.deleted) throw new Error(`The category "${before.name}" has been deleted.`);
+  // Ready to Assign and Uncategorized; get_month leaves these out too.
+  if (before.internal) throw new Error(`Money can't be assigned to "${before.name}".`);
+
+  const target =
+    request.assigned !== undefined
+      ? toMilliunits(request.assigned)
+      : before.budgeted + toMilliunits(request.add);
+  if (!Number.isSafeInteger(target)) throw new Error('The new assigned amount is out of range.');
+
+  const after = (await client.patch(path, { category: { budgeted: target } }, monthCategorySchema))
+    .data.category;
+
+  const result = {
+    month: request.month,
+    category_id: after.id,
+    category: after.name,
+    group: after.category_group_name ?? null,
+    previous_assigned: fromMilliunits(before.budgeted),
+    assigned: fromMilliunits(after.budgeted),
+    change: fromMilliunits(after.budgeted - before.budgeted),
+    available: fromMilliunits(after.balance),
+  };
+  if (after.budgeted !== target) {
+    return {
+      status: 'not_applied' as const,
+      reason: `YNAB saved ${fromMilliunits(after.budgeted)} instead of ${fromMilliunits(target)}.`,
+      ...result,
+    };
+  }
+  return { status: 'updated' as const, ...result };
 }

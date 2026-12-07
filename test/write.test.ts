@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { YnabClient } from '../src/ynab/client';
 import {
   annotateTransactions,
+  assignToCategory,
   categorizeTransactions,
+  toMilliunits,
   type AnnotationRequest,
   type CategorizationRequest,
 } from '../src/ynab/write';
@@ -192,5 +194,159 @@ describe('annotateTransactions', () => {
     const result = await annotateTransactions(new YnabClient('token'), 'plan', [annotation]);
 
     expect(result.results[0]).toMatchObject({ id: 't1', status: 'not_applied' });
+  });
+});
+
+describe('toMilliunits', () => {
+  it('converts decimal currency to thousandths', () => {
+    expect(toMilliunits(600)).toBe(600000);
+    expect(toMilliunits(781.22)).toBe(781220);
+    expect(toMilliunits(-0.005)).toBe(-5);
+  });
+
+  it('refuses amounts finer than a thousandth', () => {
+    expect(() => toMilliunits(1.0005)).toThrow('three decimal places');
+  });
+
+  it('refuses amounts out of range', () => {
+    expect(() => toMilliunits(Number.NaN)).toThrow('out of range');
+    expect(() => toMilliunits(2e9)).toThrow('out of range');
+  });
+});
+
+describe('assignToCategory', () => {
+  const category = {
+    id: 'xmas',
+    name: 'Christmas',
+    category_group_name: 'Holidays',
+    deleted: false,
+    internal: false,
+    budgeted: 200000,
+    activity: -50000,
+    balance: 150000,
+  };
+
+  /** Answers the read with `category`, and the save with what was sent unless `saved` is given. */
+  function stubCategory(overrides: Record<string, unknown> = {}, saved?: Record<string, unknown>) {
+    const calls: { method: string; url: string; body: unknown }[] = [];
+    const current = { ...category, ...overrides };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: URL, init: RequestInit) => {
+        const method = init.method ?? 'GET';
+        const body = init.body === undefined ? undefined : JSON.parse(String(init.body));
+        calls.push({ method, url: String(url), body });
+        if (method === 'GET') return Response.json({ data: { category: current } });
+        const budgeted = (body as { category: { budgeted: number } }).category.budgeted;
+        const balance = current.balance + budgeted - current.budgeted;
+        return Response.json({ data: { category: { ...current, budgeted, balance, ...saved } } });
+      }),
+    );
+    return calls;
+  }
+
+  it('adds to the current amount, reading it first', async () => {
+    const calls = stubCategory();
+
+    const result = await assignToCategory(new YnabClient('token'), 'plan', {
+      month: '2026-12-01',
+      categoryId: 'xmas',
+      add: 600,
+    });
+
+    expect(calls.map((call) => call.method)).toEqual(['GET', 'PATCH']);
+    expect(calls[1]?.url).toBe(
+      'https://api.ynab.com/v1/plans/plan/months/2026-12-01/categories/xmas',
+    );
+    expect(calls[1]?.body).toEqual({ category: { budgeted: 800000 } });
+    expect(result).toEqual({
+      status: 'updated',
+      month: '2026-12-01',
+      category_id: 'xmas',
+      category: 'Christmas',
+      group: 'Holidays',
+      previous_assigned: 200,
+      assigned: 800,
+      change: 600,
+      available: 750,
+    });
+  });
+
+  it('sets the total, and reports the previous amount so it can be undone', async () => {
+    const calls = stubCategory();
+
+    const result = await assignToCategory(new YnabClient('token'), 'plan', {
+      month: '2026-12-01',
+      categoryId: 'xmas',
+      assigned: 125.5,
+    });
+
+    expect(calls[1]?.body).toEqual({ category: { budgeted: 125500 } });
+    expect(result).toMatchObject({ status: 'updated', previous_assigned: 200, change: -74.5 });
+  });
+
+  it('takes money out with a negative add', async () => {
+    const calls = stubCategory();
+
+    await assignToCategory(new YnabClient('token'), 'plan', {
+      month: '2026-12-01',
+      categoryId: 'xmas',
+      add: -50,
+    });
+
+    expect(calls[1]?.body).toEqual({ category: { budgeted: 150000 } });
+  });
+
+  it('reports not_applied when YNAB saves a different amount', async () => {
+    stubCategory({}, { budgeted: 200000 });
+
+    const result = await assignToCategory(new YnabClient('token'), 'plan', {
+      month: '2026-12-01',
+      categoryId: 'xmas',
+      add: 600,
+    });
+
+    expect(result).toMatchObject({ status: 'not_applied', assigned: 200, change: 0 });
+  });
+
+  it('refuses a deleted category without saving', async () => {
+    const calls = stubCategory({ deleted: true });
+
+    await expect(
+      assignToCategory(new YnabClient('token'), 'plan', {
+        month: '2026-12-01',
+        categoryId: 'xmas',
+        add: 600,
+      }),
+    ).rejects.toThrow('deleted');
+    expect(calls.map((call) => call.method)).toEqual(['GET']);
+  });
+
+  it('refuses internal categories such as Ready to Assign without saving', async () => {
+    const calls = stubCategory({ internal: true, name: 'Inflow: Ready to Assign' });
+
+    await expect(
+      assignToCategory(new YnabClient('token'), 'plan', {
+        month: '2026-12-01',
+        categoryId: 'xmas',
+        assigned: 10,
+      }),
+    ).rejects.toThrow("can't be assigned");
+    expect(calls.map((call) => call.method)).toEqual(['GET']);
+  });
+
+  it('raises YNAB errors from the read without saving', async () => {
+    const error = { error: { id: '404', name: 'not_found', detail: 'Category not found' } };
+    const stub = vi.fn(async () => Response.json(error, { status: 404 }));
+    vi.stubGlobal('fetch', stub);
+
+    await expect(
+      assignToCategory(new YnabClient('token'), 'plan', {
+        month: '2026-12-01',
+        categoryId: 'missing',
+        add: 1,
+      }),
+    ).rejects.toThrow('Category not found');
+    expect(stub).toHaveBeenCalledTimes(1);
   });
 });
