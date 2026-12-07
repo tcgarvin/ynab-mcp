@@ -1,7 +1,7 @@
 # MCP Server for YNAB
 
-A private remote MCP server that lets an AI assistant read YNAB data, and categorize and annotate
-transactions.
+A private remote MCP server that lets an AI assistant read YNAB data, categorize and annotate
+transactions, and assign money to categories.
 It runs on the Cloudflare Workers Free plan at `https://ynab-mcp.tcgarvin.com/mcp`.
 
 ## Tools
@@ -17,6 +17,7 @@ It runs on the Cloudflare Workers Free plan at `https://ynab-mcp.tcgarvin.com/mc
 | `list_scheduled_transactions` | Upcoming and recurring transactions                          |
 | `categorize_transactions`     | Set the category and approval status of existing transactions |
 | `annotate_transactions`       | Set the memo and flag color of existing transactions         |
+| `assign_to_category`          | Set or add to one category's assigned amount for one month   |
 
 ## How it works
 
@@ -37,8 +38,10 @@ It runs on the Cloudflare Workers Free plan at `https://ynab-mcp.tcgarvin.com/mc
 - **Setup errors:** if a required secret isn't set, sign-in and MCP requests return a 503 naming the
   missing settings, without their values.
 - **Writes:** YNAB's only write-capable OAuth access is full access, so the limit on what can change
-  comes from this server offering just two write tools. Neither can change amounts, dates, payees, or
-  budget assignments, or create or delete anything.
+  comes from this server offering just three write tools. None can change transaction amounts, dates,
+  or payees, or create or delete anything. `assign_to_category` changes one category's assigned
+  amount in one month, which moves money to or from Ready to Assign. It reports the previous amount
+  so a change can be set back, and it refuses deleted categories and Ready to Assign itself.
 - **State:** every MCP request is stateless, so there are no sessions or Durable Objects.
 
 ## Cost
@@ -51,7 +54,8 @@ within the CPU limit, transaction searches return at most 500 results and cover 
 unless they have a payee, category, or type filter, which YNAB applies before the server parses
 anything. Any tool call fails if YNAB returns more than about 1 MB. The server is stateless, so it
 can't pace YNAB's 200 requests per hour; the instructions it gives agents explain that limit, the
-others here, and that "today" means the UTC date. Payee history is fetched per payee for the same reason. YNAB has no way to filter
+others here, and that "today" means the UTC date. `assign_to_category` uses two requests: it reads
+the category before saving, to add to it and to report the previous amount. Payee history is fetched per payee for the same reason. YNAB has no way to filter
 payees by name, so name search isn't offered: it would parse every payee on each call.
 
 ## Setup

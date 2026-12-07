@@ -100,6 +100,20 @@ function stubYnab(options: YnabStubOptions = {}) {
       if (url.pathname === '/v1/plans') {
         return Response.json({ data: { plans: [{ id: 'plan-1', name: 'Home' }] } });
       }
+      if (url.pathname.includes('/months/') && url.pathname.includes('/categories/')) {
+        const current = {
+          id: 'xmas',
+          name: 'Christmas',
+          deleted: false,
+          budgeted: 200000,
+          balance: 200000,
+        };
+        if (request.method === 'GET') return Response.json({ data: { category: current } });
+        const body = (await request.json()) as { category: { budgeted: number } };
+        return Response.json({
+          data: { category: { ...current, budgeted: body.category.budgeted } },
+        });
+      }
       if (request.method === 'PATCH') {
         const body = (await request.json()) as {
           transactions: { id: string; category_id: string; approved: boolean }[];
@@ -542,7 +556,7 @@ describe('KV writes', () => {
 });
 
 describe('MCP endpoint', () => {
-  it('marks only the categorize and annotate tools as writing', async () => {
+  it('marks only the categorize, annotate, and assign tools as writing', async () => {
     stubYnab();
     const { tokens } = await signIn();
     const response = await mcp(tokens.access_token, 'tools/list');
@@ -551,6 +565,7 @@ describe('MCP endpoint', () => {
     };
     expect(body.result.tools.map((tool) => tool.name).sort()).toEqual([
       'annotate_transactions',
+      'assign_to_category',
       'categorize_transactions',
       'get_month',
       'get_payee_history',
@@ -563,6 +578,7 @@ describe('MCP endpoint', () => {
     const writing = body.result.tools.filter((tool) => !tool.annotations.readOnlyHint);
     expect(writing.map((tool) => tool.name).sort()).toEqual([
       'annotate_transactions',
+      'assign_to_category',
       'categorize_transactions',
     ]);
   });
@@ -698,6 +714,44 @@ describe('MCP endpoint', () => {
     const response = await mcp(tokens.access_token, 'tools/call', {
       name: 'annotate_transactions',
       arguments: { annotations: [{ transaction_id: 't1', approved: true }] },
+    });
+    const body = (await response.json()) as { result: { isError: boolean } };
+    expect(body.result.isError).toBe(true);
+    expect(apiTokens.length).toBe(callsBefore);
+  });
+
+  it('assigns money through the MCP endpoint', async () => {
+    const { fetchedUrls } = stubYnab();
+    const { tokens } = await signIn();
+    const response = await mcp(tokens.access_token, 'tools/call', {
+      name: 'assign_to_category',
+      arguments: { month: '2026-12-01', category_id: 'xmas', add: 600 },
+    });
+    const body = (await response.json()) as { result: { content: { text: string }[] } };
+    expect(JSON.parse(body.result.content[0]?.text ?? '')).toMatchObject({
+      status: 'updated',
+      previous_assigned: 200,
+      assigned: 800,
+    });
+    expect(fetchedUrls.at(-1)).toBe(
+      'https://api.ynab.com/v1/plans/last-used/months/2026-12-01/categories/xmas',
+    );
+  });
+
+  it.each([
+    ['both assigned and add', { month: '2026-12-01', category_id: 'xmas', assigned: 1, add: 1 }],
+    ['neither assigned nor add', { month: '2026-12-01', category_id: 'xmas' }],
+    ['a month that is not its first day', { month: '2026-12-15', category_id: 'xmas', add: 1 }],
+    ['"current" as the month', { month: 'current', category_id: 'xmas', add: 1 }],
+    ['a fraction of a thousandth', { month: '2026-12-01', category_id: 'xmas', add: 1.0001 }],
+    ['an id that could alter the path', { month: '2026-12-01', category_id: '../x', add: 1 }],
+  ])('refuses an assignment with %s without calling YNAB', async (_name, args) => {
+    const { apiTokens } = stubYnab();
+    const { tokens } = await signIn();
+    const callsBefore = apiTokens.length;
+    const response = await mcp(tokens.access_token, 'tools/call', {
+      name: 'assign_to_category',
+      arguments: args,
     });
     const body = (await response.json()) as { result: { isError: boolean } };
     expect(body.result.isError).toBe(true);
