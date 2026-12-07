@@ -222,8 +222,20 @@ export async function assignToCategory(
       : before.budgeted + toMilliunits(request.add);
   if (!Number.isSafeInteger(target)) throw new Error('The new assigned amount is out of range.');
 
-  const after = (await client.patch(path, { category: { budgeted: target } }, monthCategorySchema))
-    .data.category;
+  let after: z.output<typeof monthCategorySchema>['data']['category'];
+  try {
+    after = (await client.patch(path, { category: { budgeted: target } }, monthCategorySchema)).data
+      .category;
+  } catch (error) {
+    // Once the save is sent, YNAB may have applied it even though the reply failed or didn't parse.
+    // Retrying an "add" would then add twice, so point the retry at the total instead.
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `The save to "${before.name}" may have applied even though it failed (${detail}). It ` +
+        `was ${fromMilliunits(before.budgeted)} before. Check it with get_month before doing ` +
+        `anything else, and to retry, pass assigned: ${fromMilliunits(target)}, not add.`,
+    );
+  }
 
   const result = {
     month: request.month,

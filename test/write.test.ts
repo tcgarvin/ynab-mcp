@@ -309,6 +309,55 @@ describe('assignToCategory', () => {
     expect(result).toMatchObject({ status: 'not_applied', assigned: 200, change: 0 });
   });
 
+  it('says a failed save may have applied, and gives the total to retry with', async () => {
+    const methods: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: URL, init: RequestInit) => {
+        methods.push(init.method ?? 'GET');
+        if (init.method === 'PATCH') return new Response('not json', { status: 200 });
+        return Response.json({ data: { category } });
+      }),
+    );
+
+    const failure = assignToCategory(new YnabClient('token'), 'plan', {
+      month: '2026-12-01',
+      categoryId: 'xmas',
+      add: 600,
+    });
+
+    await expect(failure).rejects.toThrow('may have applied');
+    await expect(failure).rejects.toThrow('was 200 before');
+    await expect(failure).rejects.toThrow('pass assigned: 800, not add');
+    expect(methods).toEqual(['GET', 'PATCH']);
+  });
+
+  it('says the same when the save returns an unexpected shape', async () => {
+    stubCategory({}, { budgeted: 'oops' });
+
+    await expect(
+      assignToCategory(new YnabClient('token'), 'plan', {
+        month: '2026-12-01',
+        categoryId: 'xmas',
+        add: 600,
+      }),
+    ).rejects.toThrow('pass assigned: 800, not add');
+  });
+
+  it('does not say a failed read may have applied', async () => {
+    const error = { error: { id: '500', name: 'internal', detail: 'Server trouble' } };
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(error, { status: 500 })));
+
+    const failure = assignToCategory(new YnabClient('token'), 'plan', {
+      month: '2026-12-01',
+      categoryId: 'xmas',
+      add: 600,
+    });
+
+    await expect(failure).rejects.toThrow('Server trouble');
+    await expect(failure).rejects.not.toThrow('may have applied');
+  });
+
   it('refuses a deleted category without saving', async () => {
     const calls = stubCategory({ deleted: true });
 
